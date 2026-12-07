@@ -26,6 +26,7 @@ _RETRYABLE_STREAM_ERRORS = (
 
 logger = logging.getLogger(__name__)
 
+from . import diagram_feedback as _diagram_feedback
 from . import llm_config as _llm_config
 from .marina_sql import schema_for as _schema_for
 
@@ -335,7 +336,9 @@ _DIAGRAM_TOOL = {
             "architecture, data flow, processes, sequences, relationships between tables "
             "(erDiagram), states, timelines, or mind maps -- anything where boxes and arrows "
             "explain better than prose. Mermaid lays the diagram out; you only describe "
-            "nodes and edges. Use it instead of ASCII art."
+            "nodes and edges. Use it instead of ASCII art. The tool result says whether the "
+            "diagram rendered; if it returns a parse error, fix the source and call "
+            "create_diagram again."
         ),
         "parameters": {
             "type": "object",
@@ -345,8 +348,18 @@ _DIAGRAM_TOOL = {
                     "description": (
                         "Mermaid diagram source, starting with the diagram type, e.g. "
                         "'flowchart LR', 'sequenceDiagram', 'erDiagram', 'stateDiagram-v2', "
-                        "'classDiagram', 'mindmap', 'timeline', 'gantt'. Put node labels "
-                        "that contain punctuation in double quotes, e.g. A[\"Marina (API)\"]."
+                        "'classDiagram', 'mindmap', 'timeline', 'gantt'. Rules: put EVERY "
+                        "node label in double quotes -- parentheses, commas, and other "
+                        "punctuation break unquoted labels; use <br/> for a line break "
+                        "inside a label, never \\n; give subgraphs an id and a quoted "
+                        "title. Example:\n"
+                        "flowchart LR\n"
+                        "    subgraph src[\"Data sources\"]\n"
+                        "        A[\"Remote APIs<br/>(REST, DBs)\"]\n"
+                        "    end\n"
+                        "    B[\"Shipyard<br/>(sync & mapping)\"]\n"
+                        "    C[(\"MinIO\")]\n"
+                        "    A --> B --> C"
                     ),
                 },
                 "title": {"type": "string", "description": "Short title shown above the diagram"},
@@ -570,7 +583,8 @@ async def insight_agent(
       ("thinking", str)  -- reasoning_content chunk from a thinking model
       ("token",    str)  -- LLM text token(s) to stream
       ("plot",     dict) -- Plotly spec + row data for frontend rendering
-      ("diagram",  dict) -- Mermaid source + title for frontend rendering
+      ("diagram",  dict) -- Mermaid source + title + id for frontend rendering;
+                            the page reports the render outcome back by id
       ("preview",  dict) -- file preview metadata for UI modal
       ("done",     list) -- list of table_results on completion
       ("error",    str)  -- fatal error message
@@ -895,12 +909,26 @@ async def insight_agent(
                 if not source:
                     tool_content = json.dumps({"error": "source argument was empty"})
                 else:
-                    yield ("diagram", {"title": args.get("title", ""), "source": source})
-                    # Mermaid renders in the browser, so a syntax error is shown
-                    # to the user there; the model never hears about it.
-                    tool_content = json.dumps({
-                        "status": "diagram sent to the page; it renders in the user's browser",
-                    })
+                    # Mermaid renders in the browser. Open a waiter first so
+                    # the page's report can't arrive before we listen, send
+                    # the diagram, then hand the model whatever the page says.
+                    diagram_id = _diagram_feedback.open_waiter()
+                    yield ("diagram", {"id": diagram_id,
+                                       "title": args.get("title", ""), "source": source})
+                    yield ("status", "Rendering diagram...")
+                    outcome = await _diagram_feedback.wait(diagram_id)
+                    if outcome is None:
+                        tool_content = json.dumps({
+                            "status": "diagram sent, but the page did not report whether it "
+                                      "rendered; render status unknown",
+                        })
+                    elif outcome["ok"]:
+                        tool_content = json.dumps({"status": "diagram rendered"})
+                    else:
+                        tool_content = json.dumps({
+                            "error": f"Mermaid could not render the diagram: {outcome['error']}",
+                            "hint": "Fix the source and call create_diagram again.",
+                        })
 
             elif name == "read_document":
                 if dispatch_file is None:

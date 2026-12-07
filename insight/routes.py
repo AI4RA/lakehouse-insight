@@ -15,6 +15,7 @@ from fastapi.templating import Jinja2Templates
 
 from . import auth as _auth
 from . import credentials as _credentials
+from . import diagram_feedback as _diagram_feedback
 from . import llm as _llm
 from . import llm_config as _llm_config
 from . import marina_client as _marina
@@ -237,6 +238,19 @@ def register(app: FastAPI, templates: Jinja2Templates) -> None:
         except Exception as e:
             return JSONResponse({"error": str(e)}, status_code=502)
         return Response(content=content, media_type=content_type)
+
+    @app.post("/diagram-result", summary="Page reports whether a create_diagram diagram rendered")
+    async def insight_diagram_result(
+        id: str = Form(...),
+        ok: str = Form(...),
+        error: str = Form(""),
+    ):
+        # The waiting agent passes this to the model as the tool result.
+        # 404 when nobody is waiting: unknown id, or the agent timed out.
+        accepted = _diagram_feedback.resolve(id, ok == "true", error)
+        if not accepted:
+            return JSONResponse({"error": "No diagram waiting for this id."}, status_code=404)
+        return JSONResponse({"ok": True})
 
     @app.post("/chat", summary="Ask the insight chatbot a question")
     async def insight_chat(
