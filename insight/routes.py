@@ -388,6 +388,8 @@ async def _stream(question, headers, streams, transport, client_id,
                 yield _sse("token", text=data)
             elif event_type == "plot":
                 yield _sse("plot", **data)
+            elif event_type == "diagram":
+                yield _sse("diagram", **data)
             elif event_type == "preview":
                 yield _sse("preview", **data)
             elif event_type == "done":

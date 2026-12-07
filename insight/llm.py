@@ -324,6 +324,41 @@ _SQL_TOOLS = [
 ]
 
 
+# Shared by both transports: drawing a diagram touches no data, so it is
+# the same tool whether the session talks to Marina over REST or SQL.
+_DIAGRAM_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "create_diagram",
+        "description": (
+            "Draw a diagram from Mermaid source and show it to the user. Use it for "
+            "architecture, data flow, processes, sequences, relationships between tables "
+            "(erDiagram), states, timelines, or mind maps -- anything where boxes and arrows "
+            "explain better than prose. Mermaid lays the diagram out; you only describe "
+            "nodes and edges. Use it instead of ASCII art."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "description": (
+                        "Mermaid diagram source, starting with the diagram type, e.g. "
+                        "'flowchart LR', 'sequenceDiagram', 'erDiagram', 'stateDiagram-v2', "
+                        "'classDiagram', 'mindmap', 'timeline', 'gantt'. Put node labels "
+                        "that contain punctuation in double quotes, e.g. A[\"Marina (API)\"]."
+                    ),
+                },
+                "title": {"type": "string", "description": "Short title shown above the diagram"},
+            },
+            "required": ["source", "title"],
+        },
+    },
+}
+_INSIGHT_TOOLS.append(_DIAGRAM_TOOL)
+_SQL_TOOLS.append(_DIAGRAM_TOOL)
+
+
 # REST tools that act on one stream's data. In a session spanning several
 # streams each of them gets a required `stream` argument, because Marina
 # scopes every REST request to exactly one stream.
@@ -460,6 +495,9 @@ def _build_agent_system(schema_info: list[dict], file_catalog: list[dict],
             "then briefly explain what the chart shows. Use trendline=true on scatter plots "
             "when the user asks for a trendline or regression.\n"
             "- For data questions: call run_sql, then answer in prose.\n"
+            "- For diagram requests (architecture, data flow, processes, table relationships): "
+            "call create_diagram with Mermaid source instead of drawing ASCII art, then briefly "
+            "explain the diagram.\n"
             "- Introspection (tables / columns / available schemas): call run_sql with one of "
             "the SHOW/DESCRIBE commands below so the user sees the query. Don't paraphrase the "
             "schema from memory.\n"
@@ -494,6 +532,9 @@ def _build_agent_system(schema_info: list[dict], file_catalog: list[dict],
             "- For large result sets, use offset with limit to paginate through data.\n"
             "- For questions requiring all rows: use a high limit (e.g. 10000) in query_table.\n"
             "- For data questions: call query_table, then answer in prose.\n"
+            "- For diagram requests (architecture, data flow, processes, table relationships): "
+            "call create_diagram with Mermaid source instead of drawing ASCII art, then briefly "
+            "explain the diagram.\n"
             "- For questions about what data is available: answer directly from the table and document lists above without calling tools.\n"
             "- When the user asks to open, show, display, or preview a file: call preview_file with the file_hash. "
             "Briefly confirm which file you are opening.\n"
@@ -529,6 +570,7 @@ async def insight_agent(
       ("thinking", str)  -- reasoning_content chunk from a thinking model
       ("token",    str)  -- LLM text token(s) to stream
       ("plot",     dict) -- Plotly spec + row data for frontend rendering
+      ("diagram",  dict) -- Mermaid source + title for frontend rendering
       ("preview",  dict) -- file preview metadata for UI modal
       ("done",     list) -- list of table_results on completion
       ("error",    str)  -- fatal error message
@@ -847,6 +889,18 @@ async def insight_agent(
                         "columns": last_query_result.get("columns", []),
                     })
                     tool_content = json.dumps({"status": "plot rendered"})
+
+            elif name == "create_diagram":
+                source = (args.get("source") or "").strip()
+                if not source:
+                    tool_content = json.dumps({"error": "source argument was empty"})
+                else:
+                    yield ("diagram", {"title": args.get("title", ""), "source": source})
+                    # Mermaid renders in the browser, so a syntax error is shown
+                    # to the user there; the model never hears about it.
+                    tool_content = json.dumps({
+                        "status": "diagram sent to the page; it renders in the user's browser",
+                    })
 
             elif name == "read_document":
                 if dispatch_file is None:
