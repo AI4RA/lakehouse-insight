@@ -109,8 +109,8 @@ async def discover_schema(headers: dict, client_id: str, stream_name: str) -> li
     but populated via SHOW TABLES / DESCRIBE against the SQL endpoint.
 
     Scoped to the single `(client_id, stream_name)` schema -- post-#276 the
-    SQL gateway no longer allows cross-stream queries, so each Insight
-    session targets exactly one stream just like the REST path does.
+    SQL gateway allows one stream-schema per statement. An "All streams"
+    session calls this once per stream.
 
     Falls back to the pre-#276 per-client schema `lakehouse."client_<id>"`
     when the per-stream schema doesn't exist yet (transitional Marinas).

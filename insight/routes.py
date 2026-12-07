@@ -22,6 +22,77 @@ from . import marina_sql as _marina_sql
 
 logger = logging.getLogger(__name__)
 
+# Saved as `stream_name` when the user picks "All streams" in Settings. The
+# session then spans every querying stream the client can see. Marina still
+# scopes each individual request to one stream (REST `stream` body field,
+# SQL one stream-schema per statement -- ui-insight/lakehouse#276); Insight
+# just stops limiting the *session* to one of them.
+ALL_STREAMS = "*"
+
+
+def _session_streams(client_id: str, private_key_pem: str, stream_name: str) -> list[str]:
+    """The streams this session spans: the saved one, or every querying
+    stream Marina lists for the client when "All streams" is saved."""
+    if stream_name != ALL_STREAMS:
+        return [stream_name]
+    headers = _auth.auth_headers(client_id, private_key_pem)
+    return [s["stream_name"] for s in _marina.fetch_streams(headers).get("querying", [])]
+
+
+async def _load_tables(transport: str, headers: dict, client_id: str, stream: str) -> list[dict]:
+    """One stream's table listing, each table tagged with its stream."""
+    if transport == "sql":
+        tables = await _marina_sql.discover_schema(headers, client_id, stream)
+    else:
+        tables = _marina.fetch_schema(headers, stream).get("tables", [])
+    return [{**t, "stream": stream} for t in tables]
+
+
+def _load_files(headers: dict, stream: str) -> list[dict]:
+    """One stream's file catalog (REST only), each file tagged with its stream."""
+    return [{**f, "stream": stream} for f in _marina.fetch_file_catalog(headers, stream)]
+
+
+async def _load_streams(transport: str, headers: dict, client_id: str,
+                        streams: list[str]) -> tuple[list[dict], list[dict], list[dict]]:
+    """Load every stream's tables (and REST file catalog) and record how each
+    one went, so the UI can say which streams loaded and which failed.
+
+    Returns (tables, files, stream_status). Each stream_status entry is
+    {"stream", "ok": True, "table_count", "file_count"} or
+    {"stream", "ok": False, "error"} where `error` is Marina's error as-is.
+    Callers decide what a failure means; nothing is silently dropped.
+    """
+    tables: list[dict] = []
+    files: list[dict] = []
+    status: list[dict] = []
+    for s in streams:
+        try:
+            s_tables = await _load_tables(transport, headers, client_id, s)
+            # File catalog is REST-only; SQL clients have no equivalent.
+            s_files = _load_files(headers, s) if transport != "sql" else []
+        except Exception as e:
+            status.append({"stream": s, "ok": False, "error": str(e)})
+            continue
+        tables.extend(s_tables)
+        files.extend(s_files)
+        status.append({"stream": s, "ok": True,
+                       "table_count": len(s_tables), "file_count": len(s_files)})
+    return tables, files, status
+
+
+def _status_report(status: list[dict]) -> str:
+    """Plain-text, one line per stream: what loaded and what Marina said."""
+    failed = [st for st in status if not st["ok"]]
+    lines = [f"Marina failed to load {len(failed)} of {len(status)} stream(s):"]
+    for st in status:
+        if st["ok"]:
+            lines.append(f"  \u2713 {st['stream']}: {st['table_count']} table(s), "
+                         f"{st['file_count']} file(s)")
+        else:
+            lines.append(f"  \u2717 {st['stream']}: {st['error']}")
+    return "\n".join(lines)
+
 
 def register(app: FastAPI, templates: Jinja2Templates) -> None:
     """Attach insight routes to a FastAPI app."""
@@ -122,23 +193,17 @@ def register(app: FastAPI, templates: Jinja2Templates) -> None:
     @app.get("/tables", summary="List tables visible to the configured Marina client (transport-aware)")
     async def insight_tables():
         client_id, private_key_pem, stream_name, transport = _credentials.read()
-        if transport == "sql":
-            if not client_id or not private_key_pem or not stream_name:
-                return JSONResponse({"error": "Not configured."}, status_code=400)
-            try:
-                sql_headers = _marina_sql.auth_headers_sql(client_id, private_key_pem)
-                tables = await _marina_sql.discover_schema(sql_headers, client_id, stream_name)
-                # File catalog is REST-only; SQL clients have no equivalent.
-                return JSONResponse({"tables": tables, "files": []})
-            except Exception as e:
-                return JSONResponse({"error": str(e)}, status_code=500)
         if not client_id or not private_key_pem or not stream_name:
             return JSONResponse({"error": "Not configured."}, status_code=400)
         try:
-            headers = _auth.auth_headers(client_id, private_key_pem)
-            schema_info = _marina.fetch_schema(headers, stream_name).get("tables", [])
-            file_catalog = _marina.fetch_file_catalog(headers, stream_name)
-            return JSONResponse({"tables": schema_info, "files": file_catalog})
+            streams = _session_streams(client_id, private_key_pem, stream_name)
+            if transport == "sql":
+                headers = _marina_sql.auth_headers_sql(client_id, private_key_pem)
+            else:
+                headers = _auth.auth_headers(client_id, private_key_pem)
+            tables, files, status = await _load_streams(transport, headers, client_id, streams)
+            return JSONResponse({"streams": streams, "stream_status": status,
+                                 "tables": tables, "files": files})
         except Exception as e:
             return JSONResponse({"error": str(e)}, status_code=500)
 
@@ -158,13 +223,17 @@ def register(app: FastAPI, templates: Jinja2Templates) -> None:
         return JSONResponse({"ok": True})
 
     @app.get("/preview/{file_hash}", summary="Proxy a file from Marina for preview rendering")
-    async def insight_preview(file_hash: str):
+    async def insight_preview(file_hash: str, stream: str = ""):
         client_id, private_key_pem, stream_name, _ = _credentials.read()
         if not client_id or not private_key_pem or not stream_name:
             return JSONResponse({"error": "Not configured."}, status_code=400)
+        # Files live in a stream, so an "All streams" session has to say which.
+        target_stream = stream.strip() or stream_name
+        if target_stream == ALL_STREAMS:
+            return JSONResponse({"error": "stream query parameter required"}, status_code=400)
         try:
             headers = _auth.auth_headers(client_id, private_key_pem)
-            content, content_type = _marina.fetch_file_raw(headers, stream_name, file_hash)
+            content, content_type = _marina.fetch_file_raw(headers, target_stream, file_hash)
         except Exception as e:
             return JSONResponse({"error": str(e)}, status_code=502)
         return Response(content=content, media_type=content_type)
@@ -177,8 +246,8 @@ def register(app: FastAPI, templates: Jinja2Templates) -> None:
         history: str = Form(None),
     ):
         client_id, private_key_pem, stream_name, transport = _credentials.read()
-        # Both transports now require stream_name -- SQL went per-stream in
-        # ui-insight/lakehouse#276.
+        # Both transports require a stream pick -- one stream, or "All
+        # streams" (ALL_STREAMS). SQL went per-stream in ui-insight/lakehouse#276.
         if not client_id or not private_key_pem or not stream_name:
             logger.warning("insight/chat 400: insight credentials not configured (need client_id, key, and stream)")
             return JSONResponse({"error": "Insight not configured."}, status_code=400)
@@ -199,8 +268,16 @@ def register(app: FastAPI, templates: Jinja2Templates) -> None:
             logger.warning("insight/chat 502: token exchange failed: %s", e)
             return JSONResponse({"error": f"Marina auth failed: {e}"}, status_code=502)
 
+        try:
+            streams = _session_streams(client_id, private_key_pem, stream_name)
+        except Exception as e:
+            logger.warning("insight/chat 502: listing streams failed: %s", e)
+            return JSONResponse({"error": str(e)}, status_code=502)
+        if not streams:
+            return JSONResponse({"error": "No querying streams for this client."}, status_code=400)
+
         return StreamingResponse(
-            _stream(question, headers, stream_name, transport, client_id,
+            _stream(question, headers, streams, transport, client_id,
                     cached_schema, cached_file_catalog, conversation_history),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
@@ -236,34 +313,31 @@ def _parse_history(raw: str | None) -> list[dict]:
     ]
 
 
-async def _stream(question, headers, stream_name, transport, client_id,
+async def _stream(question, headers, streams, transport, client_id,
                    cached_schema, cached_file_catalog, history):
     sql_mode = transport == "sql"
 
+    # The page sends back what /tables returned (each item tagged with its
+    # stream) only when every stream loaded. Saving Settings reloads the
+    # page, so the cache always matches the session's streams.
     if cached_schema is not None:
         schema_info = cached_schema
-    else:
-        yield _sse("status", text="Loading schema...")
-        try:
-            if sql_mode:
-                schema_info = await _marina_sql.discover_schema(headers, client_id, stream_name)
-            else:
-                schema_info = _marina.fetch_schema(headers, stream_name).get("tables", [])
-        except Exception as e:
-            yield _sse("error", text=str(e))
-            return
-        if not schema_info:
-            yield _sse("error", text=f"No tables configured on stream '{stream_name}'.")
-            return
-
-    if sql_mode:
         # SQL gateway has no file catalog; the read_document / preview_file
         # tools aren't in the SQL tool surface.
-        file_catalog: list = []
-    elif cached_file_catalog:
-        file_catalog = cached_file_catalog
+        file_catalog = [] if sql_mode else (cached_file_catalog or [])
     else:
-        file_catalog = _marina.fetch_file_catalog(headers, stream_name)
+        yield _sse("status", text="Loading schema...")
+        schema_info, file_catalog, status = await _load_streams(
+            transport, headers, client_id, streams)
+        # Fail loudly: if any stream didn't load, stop and say which ones
+        # did and which didn't, rather than answering from a partial set.
+        if not all(st["ok"] for st in status):
+            yield _sse("error", text=_status_report(status))
+            return
+        if not schema_info:
+            names = ", ".join(f"'{s}'" for s in streams)
+            yield _sse("error", text=f"No tables configured on stream {names}.")
+            return
 
     if sql_mode:
         async def dispatch_sql(sql):
@@ -272,16 +346,15 @@ async def _stream(question, headers, stream_name, transport, client_id,
             "dispatch_sql": dispatch_sql,
             "transport": "sql",
             "client_id": client_id,
-            "stream_name": stream_name,
         }
     else:
-        async def dispatch_query(table, filters, limit, offset=None, group_by=None, aggregate=None):
+        async def dispatch_query(stream, table, filters, limit, offset=None, group_by=None, aggregate=None):
             return await _marina.query(
-                headers, stream_name, table, filters, limit,
+                headers, stream, table, filters, limit,
                 offset=offset, group_by=group_by, aggregate=aggregate,
             )
-        async def dispatch_file(file_hash):
-            return await _marina.fetch_file_text(headers, stream_name, file_hash)
+        async def dispatch_file(stream, file_hash):
+            return await _marina.fetch_file_text(headers, stream, file_hash)
         agent_kwargs = {
             "dispatch_query": dispatch_query,
             "dispatch_file": dispatch_file,
@@ -290,6 +363,7 @@ async def _stream(question, headers, stream_name, transport, client_id,
     try:
         agent_iter = _llm.insight_agent(
             question, schema_info, file_catalog, history or None,
+            streams=streams,
             **agent_kwargs,
         ).__aiter__()
         pending_next: asyncio.Task | None = None
