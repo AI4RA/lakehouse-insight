@@ -89,7 +89,7 @@
                 REST: Marina's structured /query endpoint, scoped per querying stream.
                 SQL: Marina's Trino-style SQL gateway, also scoped per stream
                 (schema = <code>lakehouse."client_&lt;id&gt;__&lt;stream&gt;"</code>).
-                Pick a stream below either way.
+                Pick a stream, or all streams, below either way.
               </div>
             </div>
             <div>
@@ -122,10 +122,11 @@
               <select id="config-stream-name"
                 data-saved="{{ saved_stream or '' }}"
                 style="width:100%;font-size:0.82rem;padding:0.4rem 0.6rem;border:1px solid var(--border);border-radius:0.375rem">
-                {% if saved_stream %}<option value="{{ saved_stream }}" selected>{{ saved_stream }}</option>{% else %}<option value="">-- save client_id + key first, then refresh --</option>{% endif %}
+                {% if saved_stream %}<option value="{{ saved_stream }}" selected>{{ 'All streams' if saved_stream == '*' else saved_stream }}</option>{% else %}<option value="">-- save client_id + key first, then refresh --</option>{% endif %}
               </select>
               <div class="text-xs text-slate-400 mt-1">
-                Insight scopes every query to one stream. Switch streams to compare what Marina exposes under different stream definitions.
+                Pick one stream, or "All streams" to ask about every stream this client can query.
+                Marina still runs each request against one stream, so the chat shows which stream every query went to.
               </div>
             </div>
           </div>
@@ -675,6 +676,29 @@ if (_currentConv.messages.length) {
 }
 renderHistorySidebar();
 
+// Heading for one stream in the Tables / Files panels: a check and its
+// counts when Marina loaded it, a cross when it didn't.
+function streamHeading(st) {
+  var h = document.createElement('div');
+  h.style.cssText = 'padding:0.5rem 0 0.15rem;font-size:0.68rem;font-weight:600;letter-spacing:0.03em;color:' + (st.ok ? '#64748b' : '#dc2626');
+  var detail = '';
+  if (st.ok && st.table_count !== undefined) {
+    detail = ' \u00b7 ' + st.table_count + ' table' + (st.table_count !== 1 ? 's' : '');
+  } else if (!st.ok) {
+    detail = ' \u00b7 failed';
+  }
+  h.textContent = (st.ok ? '\u2713 ' : '\u2717 ') + st.stream + detail;
+  return h;
+}
+
+// Marina's error for a stream that failed to load, shown as-is.
+function streamError(st) {
+  var e = document.createElement('div');
+  e.style.cssText = 'font-size:0.7rem;color:#dc2626;white-space:pre-wrap;word-break:break-word;padding:0 0 0.35rem;border-bottom:1px solid #f1f5f9';
+  e.textContent = st.error || 'failed';
+  return e;
+}
+
 (function loadAvailableResources() {
   var tablesLoading = document.getElementById('resources-tables-loading');
   var filesLoading = document.getElementById('resources-files-loading');
@@ -694,39 +718,75 @@ renderHistorySidebar();
 
       var tables = data.tables || [];
       var files = data.files || [];
-      _schemaCache = tables;
-      _filesCache = files;
+      var status = data.stream_status || [];
+      var failed = status.filter(function(st) { return !st.ok; });
+      // Per-stream headings when the session spans several streams, or when
+      // any stream failed (so the failure is visible even with one stream).
+      var byStream = (data.streams || []).length > 1 || failed.length > 0;
+      // Only hand the cache to /chat when every stream loaded; otherwise
+      // /chat reloads and reports the failure instead of answering from a
+      // partial set of streams.
+      _schemaCache = failed.length ? null : tables;
+      _filesCache = failed.length ? null : files;
       resizeInsightGrid();
 
       // Tab counts
       var tabTables = document.getElementById('side-tab-tables');
       var tabFiles = document.getElementById('side-tab-files');
-      if (tabTables) tabTables.textContent = 'Tables' + (tables.length ? ' (' + tables.length + ')' : '');
+      if (tabTables) {
+        tabTables.textContent = 'Tables' + (tables.length ? ' (' + tables.length + ')' : '') + (failed.length ? ' \u26a0' : '');
+        if (failed.length) tabTables.title = failed.length + ' of ' + status.length + ' stream(s) failed to load';
+      }
       if (tabFiles) tabFiles.textContent = 'Files' + (files.length ? ' (' + files.length + ')' : '');
 
       // Tables panel
       if (tablesLoading) tablesLoading.style.display = 'none';
       if (!tables.length) {
         if (tablesEmpty) tablesEmpty.style.display = '';
-      } else if (tablesList) {
+      }
+      if (tablesList && (tables.length || failed.length)) {
+        if (tablesEmpty) tablesEmpty.style.display = 'none';
         tablesList.style.display = 'flex';
-        tables.forEach(function(t) {
+        var appendTable = function(t) {
           var cols = (t.columns || []);
           var item = document.createElement('div');
           item.style.cssText = 'padding:0.25rem 0;border-bottom:1px solid #f1f5f9;display:flex;align-items:center;justify-content:space-between';
           item.innerHTML = '<span class="text-xs" style="font-weight:500;color:#334155">' + escapeHtml(t.name) + '</span>'
             + '<span class="text-xs" style="color:#94a3b8">' + cols.length + ' col' + (cols.length !== 1 ? 's' : '') + '</span>';
           tablesList.appendChild(item);
-        });
+        };
+        if (byStream) {
+          status.forEach(function(st) {
+            tablesList.appendChild(streamHeading(st));
+            if (!st.ok) { tablesList.appendChild(streamError(st)); return; }
+            tables.filter(function(t) { return t.stream === st.stream; }).forEach(appendTable);
+          });
+        } else {
+          tables.forEach(appendTable);
+        }
       }
 
       // Files panel
       if (filesLoading) filesLoading.style.display = 'none';
       if (!files.length) {
         if (filesEmpty) filesEmpty.style.display = '';
-      } else if (filesList) {
+      }
+      if (filesList && (files.length || failed.length)) {
+        if (filesEmpty) filesEmpty.style.display = 'none';
         filesList.style.display = 'flex';
+        var fileStatus = {};
+        status.forEach(function(st) { fileStatus[st.stream] = st; });
+        var lastFileStream = null;
+        // Failed streams first, so their errors aren't buried under file lists.
+        failed.forEach(function(st) {
+          filesList.appendChild(streamHeading(st));
+          filesList.appendChild(streamError(st));
+        });
         files.forEach(function(f) {
+          if (byStream && f.stream !== lastFileStream) {
+            lastFileStream = f.stream;
+            filesList.appendChild(streamHeading(fileStatus[f.stream] || { stream: f.stream, ok: true }));
+          }
           var ct = f.content_type || '';
           var readable = ct.indexOf('text/') === 0 || ct === 'application/json' || ct === 'application/xml';
           var badge = readable
@@ -843,6 +903,15 @@ function clearMaskedKey(el) {
   }
 }
 
+// "*" is the saved value for "All streams" (routes.ALL_STREAMS).
+function streamOptionsHtml(streams, prior) {
+  return '<option value="">-- choose --</option>'
+    + '<option value="*"' + (prior === '*' ? ' selected' : '') + '>All streams (' + streams.length + ')</option>'
+    + streams.map(function(s) {
+        return '<option value="' + escapeHtml(s) + '"' + (s === prior ? ' selected' : '') + '>' + escapeHtml(s) + '</option>';
+      }).join('');
+}
+
 async function loadStreams() {
   var sel = document.getElementById('config-stream-name');
   if (!sel) return;
@@ -862,10 +931,7 @@ async function loadStreams() {
       sel.innerHTML = '<option value="">(no querying streams)</option>';
       return;
     }
-    sel.innerHTML = '<option value="">-- choose --</option>'
-      + streams.map(function(s) {
-          return '<option value="' + s + '"' + (s === prior ? ' selected' : '') + '>' + s + '</option>';
-        }).join('');
+    sel.innerHTML = streamOptionsHtml(streams, prior);
   } catch (e) {
     sel.innerHTML = '<option value="">' + e + '</option>';
   }
@@ -874,9 +940,10 @@ async function loadStreams() {
 function updateTransportUI() {
   // The SQL surface used to be client-scoped (no stream), but after
   // ui-insight/lakehouse#276 it's stream-scoped just like REST -- schema is
-  // `lakehouse."client_<id>__<stream>"`, one stream per session. The stream
-  // selector is required for both transports now, so there's nothing to
-  // hide. Kept as a hook in case the two transports diverge again later.
+  // `lakehouse."client_<id>__<stream>"`, one schema per stream. The stream
+  // selector (one stream or "All streams") is required for both transports
+  // now, so there's nothing to hide. Kept as a hook in case the two
+  // transports diverge again later.
 }
 
 // On page load: stream picker uses the SAVED credentials (GET /streams).
@@ -917,10 +984,7 @@ async function previewStreamsForTypedKey() {
       sel.innerHTML = '<option value="">(no querying streams for this key)</option>';
       return;
     }
-    sel.innerHTML = '<option value="">-- choose --</option>'
-      + streams.map(function(s) {
-          return '<option value="' + s + '"' + (s === prior ? ' selected' : '') + '>' + s + '</option>';
-        }).join('');
+    sel.innerHTML = streamOptionsHtml(streams, prior);
   } catch (e) {
     sel.innerHTML = '<option value="">' + e + '</option>';
   }
@@ -1200,8 +1264,8 @@ function escapeHtml(str) {
 
 marked.use({ gfm: true, breaks: false });
 
-function openPreview(hash, filename, contentType) {
-  var url = './preview/' + hash;
+function openPreview(hash, filename, contentType, stream) {
+  var url = './preview/' + hash + (stream ? '?stream=' + encodeURIComponent(stream) : '');
   document.getElementById('preview-filename').textContent = filename;
   var body = document.getElementById('preview-body');
   body.innerHTML = '<p style="color:#94a3b8;font-size:0.8rem;padding:1rem">Loading...</p>';
@@ -1454,7 +1518,7 @@ async function submitQuestion() {
 
         } else if (data.type === 'preview') {
           setStatus('');
-          openPreview(data.file_hash, data.filename, data.content_type);
+          openPreview(data.file_hash, data.filename, data.content_type, data.stream);
 
         } else if (data.type === 'done') {
           setStatus('');
@@ -1476,7 +1540,7 @@ async function submitQuestion() {
           clearStallTimer();
           removeThinking();
           var errText = '_(error: ' + data.text + ')_';
-          addMessage('assistant', '<div style="color:#dc2626">' + escapeHtml(data.text) + '</div>');
+          addMessage('assistant', '<div style="color:#dc2626;white-space:pre-wrap">' + escapeHtml(data.text) + '</div>');
           // Persist whatever we got plus the error so the conversation survives reload.
           _currentConv.messages.push({
             role: 'assistant',

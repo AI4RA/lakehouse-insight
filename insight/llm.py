@@ -5,6 +5,7 @@ Self-contained on purpose so the insight package can be lifted into its own
 repo without dragging shipyard's broader llm_client along.
 """
 
+import copy
 import json
 import logging
 import os
@@ -26,6 +27,7 @@ _RETRYABLE_STREAM_ERRORS = (
 logger = logging.getLogger(__name__)
 
 from . import llm_config as _llm_config
+from .marina_sql import schema_for as _schema_for
 
 
 # ---------------------------------------------------------------------------
@@ -322,16 +324,59 @@ _SQL_TOOLS = [
 ]
 
 
+# REST tools that act on one stream's data. In a session spanning several
+# streams each of them gets a required `stream` argument, because Marina
+# scopes every REST request to exactly one stream.
+_STREAM_SCOPED_TOOLS = ("query_table", "read_document", "preview_file")
+
+
+def _tools_for(sql_mode: bool, streams: list[str]) -> list[dict]:
+    if sql_mode:
+        # SQL names its stream in the schema-qualified table reference.
+        return _SQL_TOOLS
+    if len(streams) <= 1:
+        return _INSIGHT_TOOLS
+    tools = copy.deepcopy(_INSIGHT_TOOLS)
+    for tool in tools:
+        fn = tool["function"]
+        if fn["name"] not in _STREAM_SCOPED_TOOLS:
+            continue
+        params = fn["parameters"]
+        params["properties"] = {
+            "stream": {
+                "type": "string",
+                "enum": list(streams),
+                "description": "The querying stream this request runs against.",
+            },
+            **params["properties"],
+        }
+        params["required"] = ["stream", *params.get("required", [])]
+    return tools
+
+
 def _build_agent_system(schema_info: list[dict], file_catalog: list[dict],
                          transport: str = "rest", client_id: str = "",
-                         stream_name: str = "") -> str:
+                         streams: list[str] | None = None) -> str:
     lines = ["You are a data assistant. Answer questions using the tools available to you.\n"]
     sql_mode = transport == "sql"
+    streams = list(streams or [])
+    multi = len(streams) > 1
     # Per ui-insight/lakehouse#276 the SQL surface is scoped per
-    # (client, stream): each session targets exactly one stream-schema,
-    # and the gateway rejects statements that reference more than one.
-    schema_qual = f'lakehouse."client_{client_id}__{stream_name}"' if sql_mode else ""
-    if sql_mode:
+    # (client, stream): one schema per stream, and the gateway rejects any
+    # statement that references more than one. A session may span several
+    # streams; each statement still targets one of them.
+    if sql_mode and multi:
+        lines.append(
+            "Data lives in one Trino schema per stream; the schemas are listed with each "
+            "stream below. Reference tables schema-qualified, e.g. "
+            f"`{_schema_for(client_id, streams[0])}.\"table_name\"`. "
+            "A single SQL statement may only reference one stream-schema -- Marina rejects "
+            "cross-stream queries at the gateway with HTTP 403. To compare streams, run one "
+            "statement per stream and compare the results. "
+            "You are talking to Marina's SQL gateway -- standard Trino SQL works.\n"
+        )
+    elif sql_mode:
+        schema_qual = _schema_for(client_id, streams[0]) if streams else ""
         lines.append(
             f"All data lives in the Trino schema `{schema_qual}`. "
             f"Reference tables schema-qualified, e.g. `{schema_qual}.\"table_name\"`. "
@@ -339,26 +384,71 @@ def _build_agent_system(schema_info: list[dict], file_catalog: list[dict],
             f"Marina rejects cross-stream queries at the gateway with HTTP 403. "
             f"You are talking to Marina's SQL gateway -- standard Trino SQL works.\n"
         )
-    if schema_info:
-        lines.append("Available tables:")
-        for t in schema_info:
-            desc = t.get("description", "")
-            col_parts = []
-            for c in t.get("columns", []):
-                col_str = f"{c['column_name']} ({c['data_type']})"
-                if c.get("description"):
-                    col_str += f" \u2014 {c['description']}"
-                col_parts.append(col_str)
-            desc_str = f" \u2014 {desc}" if desc else ""
-            name = f'{schema_qual}."{t["name"]}"' if sql_mode else t["name"]
-            lines.append(f"  {name}{desc_str}: {', '.join(col_parts)}")
-    if file_catalog and not sql_mode:
-        lines.append("\nAvailable documents:")
-        for f in file_catalog:
-            desc = f.get("description", "")
-            desc_str = f" \u2014 {desc}" if desc else ""
-            lines.append(f"  {f['file_hash']}: {f['filename']}{desc_str}")
+    elif multi:
+        lines.append(
+            "This session spans several querying streams, listed below. Marina scopes every "
+            "request to one stream, so each query_table, read_document, and preview_file call "
+            "must name its `stream`. A table name can exist in more than one stream with "
+            "different columns or rows -- the stream decides what Marina returns.\n"
+        )
+
+    def _table_line(t: dict) -> str:
+        desc = t.get("description", "")
+        col_parts = []
+        for c in t.get("columns", []):
+            col_str = f"{c['column_name']} ({c['data_type']})"
+            if c.get("description"):
+                col_str += f" \u2014 {c['description']}"
+            col_parts.append(col_str)
+        desc_str = f" \u2014 {desc}" if desc else ""
+        if sql_mode:
+            name = f'{_schema_for(client_id, t.get("stream") or streams[0])}."{t["name"]}"'
+        else:
+            name = t["name"]
+        return f"  {name}{desc_str}: {', '.join(col_parts)}"
+
+    def _doc_line(f: dict) -> str:
+        desc = f.get("description", "")
+        desc_str = f" \u2014 {desc}" if desc else ""
+        return f"  {f['file_hash']}: {f['filename']}{desc_str}"
+
+    if multi:
+        lines.append("Available tables, by stream:")
+        for stream in streams:
+            header = f"Stream `{stream}`"
+            if sql_mode:
+                header += f" (schema `{_schema_for(client_id, stream)}`)"
+            lines.append(header + ":")
+            stream_tables = [t for t in schema_info if t.get("stream") == stream]
+            if stream_tables:
+                lines.extend(_table_line(t) for t in stream_tables)
+            else:
+                lines.append("  (no tables)")
+        if file_catalog and not sql_mode:
+            lines.append("\nAvailable documents, by stream:")
+            for stream in streams:
+                stream_docs = [f for f in file_catalog if f.get("stream") == stream]
+                if stream_docs:
+                    lines.append(f"Stream `{stream}`:")
+                    lines.extend(_doc_line(f) for f in stream_docs)
+    else:
+        if schema_info:
+            lines.append("Available tables:")
+            lines.extend(_table_line(t) for t in schema_info)
+        if file_catalog and not sql_mode:
+            lines.append("\nAvailable documents:")
+            lines.extend(_doc_line(f) for f in file_catalog)
+
     if sql_mode:
+        if multi:
+            tables_cmd = f"`SHOW TABLES IN {_schema_for(client_id, '<stream>')}`"
+            describe_cmd = f"`DESCRIBE {_schema_for(client_id, '<stream>')}.\"<table_name>\"`"
+            tables_label = "List tables in a stream"
+        else:
+            schema_qual = _schema_for(client_id, streams[0]) if streams else ""
+            tables_cmd = f"`SHOW TABLES IN {schema_qual}`"
+            describe_cmd = f"`DESCRIBE {schema_qual}.\"<table_name>\"`"
+            tables_label = "List tables in the current stream"
         lines.append(
             "\nGuidelines:\n"
             "- IMPORTANT: Only answer questions using the tables listed above. Do not use "
@@ -374,15 +464,17 @@ def _build_agent_system(schema_info: list[dict], file_catalog: list[dict],
             "the SHOW/DESCRIBE commands below so the user sees the query. Don't paraphrase the "
             "schema from memory.\n"
             f"    * List your accessible stream-schemas: `SHOW SCHEMAS IN lakehouse LIKE 'client_{client_id}__%'`\n"
-            f"    * List tables in the current stream: `SHOW TABLES IN {schema_qual}`\n"
-            f"    * Describe a table's columns: `DESCRIBE {schema_qual}.\"<table_name>\"`\n"
+            f"    * {tables_label}: {tables_cmd}\n"
+            f"    * Describe a table's columns: {describe_cmd}\n"
             "- `information_schema` (e.g. `information_schema.tables`, `information_schema.columns`) "
             "is BLOCKED by Marina and returns HTTP 403. Use the SHOW/DESCRIBE commands above for "
             "introspection -- do not query `information_schema`, do not try `pg_catalog`, do not "
             "issue a bare `SHOW SCHEMAS`. The LIKE-filtered form above is the only allowed listing.\n"
             "- Read-only: INSERT/UPDATE/DELETE/DROP/ALTER are rejected by Marina with HTTP 403. "
             "Don't attempt them.\n"
-            "- Keep prose answers concise."
+            + ("- When answering from more than one stream, say which stream each figure came from.\n"
+               if multi else "")
+            + "- Keep prose answers concise."
         )
     else:
         lines.append(
@@ -406,7 +498,10 @@ def _build_agent_system(schema_info: list[dict], file_catalog: list[dict],
             "- When the user asks to open, show, display, or preview a file: call preview_file with the file_hash. "
             "Briefly confirm which file you are opening.\n"
             "- When referring to documents in your response, use the filename, not the hash.\n"
-            "- Keep prose answers concise."
+            + ("- To compare streams, call query_table once per stream and compare the results. "
+               "Say which stream each figure came from.\n"
+               if multi else "")
+            + "- Keep prose answers concise."
         )
     return "\n".join(lines)
 
@@ -420,12 +515,12 @@ async def insight_agent(
     schema_info: list[dict],
     file_catalog: list[dict],
     history: list[dict] | None,
-    dispatch_query=None,   # REST: async (table, filters, limit, offset, group_by, aggregate) -> dict
-    dispatch_file=None,    # REST: async (file_hash: str) -> str
+    dispatch_query=None,   # REST: async (stream, table, filters, limit, offset, group_by, aggregate) -> dict
+    dispatch_file=None,    # REST: async (stream, file_hash) -> str
     dispatch_sql=None,     # SQL:  async (sql: str) -> dict (columns, rows, row_count)
     transport: str = "rest",
     client_id: str = "",
-    stream_name: str = "",
+    streams: list[str] | None = None,
 ):
     """Agentic tool-calling loop for insight chat.
 
@@ -441,6 +536,11 @@ async def insight_agent(
     `transport` selects the tool surface: "rest" exposes query_table +
     create_plot + read_document + preview_file; "sql" exposes run_sql +
     create_plot only (files aren't reachable without a stream).
+
+    `streams` is the set of querying streams the session spans. With more
+    than one, the REST tools take a required `stream` argument and the SQL
+    prompt lists one schema per stream; Marina still scopes each individual
+    request to a single stream.
     """
     if not is_configured() or not get_model():
         yield ("error", "LLM not configured")
@@ -450,13 +550,15 @@ async def insight_agent(
     model = get_model()
 
     sql_mode = transport == "sql"
-    tools = _SQL_TOOLS if sql_mode else _INSIGHT_TOOLS
+    streams = list(streams or [])
+    multi = len(streams) > 1
+    tools = _tools_for(sql_mode, streams)
 
     messages: list[dict] = [
         {"role": "system",
          "content": _build_agent_system(schema_info, file_catalog,
                                           transport=transport, client_id=client_id,
-                                          stream_name=stream_name)}
+                                          streams=streams)}
     ]
     if history:
         # Trim to last 10 messages (5 exchanges) to stay within context limits.
@@ -466,6 +568,25 @@ async def insight_agent(
 
     last_query_result: dict | None = None
     table_results: list[dict] = []
+
+    def _stream_arg(args: dict) -> str:
+        """The stream a REST tool call targets: the session's only stream, or
+        the call's own `stream` argument when the session spans several."""
+        if not multi:
+            return streams[0] if streams else ""
+        return str(args.get("stream") or "").strip()
+
+    def _missing_stream(label: str, interaction: dict) -> str:
+        # Record the rejected call so it still shows up in the UI.
+        err = f"stream argument required; one of: {', '.join(streams)}"
+        table_results.append({
+            "table": label, "interaction": interaction, "error": err,
+            "rows": [], "columns": [], "row_count": 0,
+        })
+        return json.dumps({"error": err})
+
+    def _in_stream(f: dict, stream: str) -> bool:
+        return not multi or f.get("stream") == stream
     sql_query_counter = 0
     any_output = False
 
@@ -643,16 +764,21 @@ async def insight_agent(
                         "content": tool_content,
                     })
                     continue
+                stream = _stream_arg(args)
                 table = args.get("table", "")
                 filters = args.get("filters") or {}
                 limit = int(args.get("limit") or 500)
                 offset = int(args.get("offset") or 0) or None
                 group_by = args.get("group_by") or None
                 aggregate = args.get("aggregate") or None
+                # In a multi-stream session the same table name can exist in
+                # several streams, so the result label carries the stream.
+                label = f"{stream}/{table}" if multi and stream else table
                 interaction = {
                     "kind": "rest",
                     "label": "query_table",
                     "request": {
+                        "stream": stream,
                         "table": table,
                         "filters": filters,
                         "limit": limit,
@@ -661,16 +787,24 @@ async def insight_agent(
                         "aggregate": aggregate,
                     },
                 }
-                yield ("status", f"Querying {table}...")
+                if not stream:
+                    tool_content = _missing_stream(label or "query_table", interaction)
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "content": tool_content,
+                    })
+                    continue
+                yield ("status", f"Querying {label}...")
                 try:
                     result = await dispatch_query(
-                        table, filters, limit,
+                        stream, table, filters, limit,
                         offset=offset, group_by=group_by, aggregate=aggregate,
                     )
                     last_query_result = result
-                    table_results = [r for r in table_results if r["table"] != table]
+                    table_results = [r for r in table_results if r["table"] != label]
                     table_results.append({
-                        "table": table,
+                        "table": label,
                         "interaction": interaction,
                         "rows": result.get("rows", [])[:20],
                         "columns": result.get("columns", []),
@@ -684,9 +818,9 @@ async def insight_agent(
                         "note": f"Showing {len(sample)} of {result.get('row_count', 0)} rows",
                     })
                 except Exception as e:
-                    table_results = [r for r in table_results if r["table"] != table]
+                    table_results = [r for r in table_results if r["table"] != label]
                     table_results.append({
-                        "table": table,
+                        "table": label,
                         "interaction": interaction,
                         "error": str(e),
                         "rows": [],
@@ -723,22 +857,35 @@ async def insight_agent(
                         "content": tool_content,
                     })
                     continue
+                stream = _stream_arg(args)
                 file_hash = args.get("file_hash", "")
                 match = next(
-                    (f for f in file_catalog if f.get("file_hash") == file_hash),
+                    (f for f in file_catalog
+                     if f.get("file_hash") == file_hash and _in_stream(f, stream)),
                     None,
                 )
                 filename = match.get("filename", "") if match else ""
+                doc_label = f"doc: {filename or file_hash[:8]}"
+                if multi:
+                    doc_label = f"doc: {stream}/{filename or file_hash[:8]}"
                 interaction = {
                     "kind": "rest",
                     "label": "read_document",
-                    "request": {"file_hash": file_hash, "filename": filename},
+                    "request": {"stream": stream, "file_hash": file_hash, "filename": filename},
                 }
+                if not stream:
+                    tool_content = _missing_stream(doc_label, interaction)
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "content": tool_content,
+                    })
+                    continue
                 yield ("status", "Reading document...")
                 try:
-                    content = await dispatch_file(file_hash)
+                    content = await dispatch_file(stream, file_hash)
                     table_results.append({
-                        "table": f"doc: {filename or file_hash[:8]}",
+                        "table": doc_label,
                         "interaction": interaction,
                         "rows": [],
                         "columns": [],
@@ -747,7 +894,7 @@ async def insight_agent(
                     tool_content = json.dumps({"content": content[:50000]})
                 except Exception as e:
                     table_results.append({
-                        "table": f"doc: {filename or file_hash[:8]}",
+                        "table": doc_label,
                         "interaction": interaction,
                         "error": str(e),
                         "rows": [],
@@ -757,19 +904,24 @@ async def insight_agent(
                     tool_content = json.dumps({"error": str(e)})
 
             elif name == "preview_file":
+                stream = _stream_arg(args)
                 file_hash = args.get("file_hash", "")
                 match = next(
-                    (f for f in file_catalog if f.get("file_hash") == file_hash),
+                    (f for f in file_catalog
+                     if f.get("file_hash") == file_hash and _in_stream(f, stream)),
                     None,
                 )
                 filename = match.get("filename", "") if match else ""
                 interaction = {
                     "kind": "rest",
                     "label": "preview_file",
-                    "request": {"file_hash": file_hash, "filename": filename},
+                    "request": {"stream": stream, "file_hash": file_hash, "filename": filename},
                 }
-                if match:
+                if not stream:
+                    tool_content = _missing_stream(f"preview: {file_hash[:8]}", interaction)
+                elif match:
                     yield ("preview", {
+                        "stream": stream,
                         "file_hash": file_hash,
                         "filename": filename,
                         "content_type": match.get("content_type", ""),
