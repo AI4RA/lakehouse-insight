@@ -1156,6 +1156,7 @@ async function renderDiagram(container, d) {
     // Mermaid sizes the SVG itself (width 100%, max-width = natural width),
     // so small diagrams stay small and wide ones shrink to fit.
     canvas.innerHTML = out.svg;
+    return { ok: true, error: '' };
   } catch (e) {
     // Mermaid can leave its scratch element behind when parsing fails.
     var stray = document.getElementById('d' + id) || document.getElementById(id);
@@ -1164,10 +1165,23 @@ async function renderDiagram(container, d) {
     canvas.innerHTML = '';
     var err = document.createElement('div');
     err.style.cssText = 'color:#dc2626;font-size:0.8rem;white-space:pre-wrap';
-    err.textContent = 'Diagram render failed: ' + ((e && e.message) || String(e));
+    var message = (e && e.message) || String(e);
+    err.textContent = 'Diagram render failed: ' + message;
     canvas.appendChild(err);
     details.open = true;
+    return { ok: false, error: message };
   }
+}
+
+// Tell the server how a live diagram rendered; the waiting agent hands it
+// to the model as the create_diagram result, so it can fix a parse error.
+function reportDiagramResult(diagramId, outcome) {
+  if (!diagramId) return;
+  var fd = new FormData();
+  fd.append('id', diagramId);
+  fd.append('ok', outcome.ok ? 'true' : 'false');
+  fd.append('error', outcome.error || '');
+  fetch('./diagram-result', { method: 'POST', body: fd }).catch(function() {});
 }
 
 async function renderPlot(container, plotData) {
@@ -1597,7 +1611,7 @@ async function submitQuestion() {
             bubbleEl.style.maxWidth = '95%';
           }
           var diagramData = { title: data.title, source: data.source };
-          await renderDiagram(bubbleEl, diagramData);
+          reportDiagramResult(data.id, await renderDiagram(bubbleEl, diagramData));
           pendingPlots.push({ title: data.title, diagramData: diagramData });
           var container6 = document.getElementById('chat-messages');
           if (container6) container6.scrollTop = container6.scrollHeight;
