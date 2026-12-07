@@ -361,10 +361,10 @@ def _build_agent_system(schema_info: list[dict], file_catalog: list[dict],
     sql_mode = transport == "sql"
     streams = list(streams or [])
     multi = len(streams) > 1
-    # Per ui-insight/lakehouse#276 the SQL surface is scoped per
-    # (client, stream): one schema per stream, and the gateway rejects any
-    # statement that references more than one. A session may span several
-    # streams; each statement still targets one of them.
+    # The SQL surface is scoped per stream: a bearer's streams are its
+    # schemas, named after the stream (ui-insight/lakehouse#372). The
+    # gateway rejects statements that reference more than one. A session
+    # may span several streams; each statement still targets one of them.
     if sql_mode and multi:
         lines.append(
             "Data lives in one Trino schema per stream; the schemas are listed with each "
@@ -463,13 +463,13 @@ def _build_agent_system(schema_info: list[dict], file_catalog: list[dict],
             "- Introspection (tables / columns / available schemas): call run_sql with one of "
             "the SHOW/DESCRIBE commands below so the user sees the query. Don't paraphrase the "
             "schema from memory.\n"
-            f"    * List your accessible stream-schemas: `SHOW SCHEMAS IN lakehouse LIKE 'client_{client_id}__%'`\n"
+            "    * List your accessible streams (one schema each): `SHOW SCHEMAS IN lakehouse`\n"
             f"    * {tables_label}: {tables_cmd}\n"
             f"    * Describe a table's columns: {describe_cmd}\n"
             "- `information_schema` (e.g. `information_schema.tables`, `information_schema.columns`) "
             "is BLOCKED by Marina and returns HTTP 403. Use the SHOW/DESCRIBE commands above for "
             "introspection -- do not query `information_schema`, do not try `pg_catalog`, do not "
-            "issue a bare `SHOW SCHEMAS`. The LIKE-filtered form above is the only allowed listing.\n"
+            "guess schema names. The SHOW forms above are the only listings.\n"
             "- Read-only: INSERT/UPDATE/DELETE/DROP/ALTER are rejected by Marina with HTTP 403. "
             "Don't attempt them.\n"
             + ("- When answering from more than one stream, say which stream each figure came from.\n"
