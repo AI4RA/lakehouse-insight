@@ -7,6 +7,7 @@
 <script src="https://cdn.jsdelivr.net/npm/marked@15/marked.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/svg-pan-zoom@3.6.2/dist/svg-pan-zoom.min.js"></script>
 <style>
 .md-content p { margin: 0 0 0.4em }
 .md-content h1,.md-content h2,.md-content h3,.md-content h4,.md-content h5,.md-content h6 { font-weight:600;margin:0.5em 0 0.2em }
@@ -1126,14 +1127,17 @@ var _diagramSeq = 0;
 async function renderDiagram(container, d) {
   var wrap = document.createElement('div');
   wrap.style.cssText = 'margin-top:0.75rem;max-width:100%';
-  if (d.title) {
-    var t = document.createElement('div');
-    t.style.cssText = 'font-size:0.8rem;font-weight:600;color:#334155;margin-bottom:0.35rem';
-    t.textContent = d.title;
-    wrap.appendChild(t);
-  }
+  // Title on the left, zoom / download buttons on the right (added once
+  // the diagram renders), so the controls never cover the drawing.
+  var header = document.createElement('div');
+  header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:0.5rem;margin-bottom:0.35rem;min-height:1.4rem';
+  var t = document.createElement('div');
+  t.style.cssText = 'font-size:0.8rem;font-weight:600;color:#334155';
+  t.textContent = d.title || '';
+  header.appendChild(t);
+  wrap.appendChild(header);
   var canvas = document.createElement('div');
-  canvas.style.cssText = 'background:#fff;border:1px solid #e2e8f0;border-radius:4px;padding:0.5rem;overflow-x:auto';
+  canvas.style.cssText = 'background:#fff;border:1px solid #e2e8f0;border-radius:4px;padding:0.5rem;overflow:hidden';
   wrap.appendChild(canvas);
 
   var details = document.createElement('details');
@@ -1153,9 +1157,13 @@ async function renderDiagram(container, d) {
   try {
     if (!window.mermaid) throw new Error('Mermaid library did not load');
     var out = await mermaid.render(id, d.source || '');
-    // Mermaid sizes the SVG itself (width 100%, max-width = natural width),
-    // so small diagrams stay small and wide ones shrink to fit.
     canvas.innerHTML = out.svg;
+    var svgEl = canvas.querySelector('svg');
+    // Serialize for download now, before pan/zoom wraps the drawing in a
+    // transformed group, so the file is the diagram as Mermaid drew it.
+    var svgFile = diagramSvgFile(svgEl);
+    var panZoom = attachDiagramPanZoom(canvas, svgEl);
+    header.appendChild(diagramToolbar(panZoom, svgFile, d.title));
     return { ok: true, error: '' };
   } catch (e) {
     // Mermaid can leave its scratch element behind when parsing fails.
@@ -1171,6 +1179,77 @@ async function renderDiagram(container, d) {
     details.open = true;
     return { ok: false, error: message };
   }
+}
+
+// The rendered SVG as a standalone file. Serializing the live DOM (rather
+// than Mermaid's raw string) yields well-formed XML: Mermaid's HTML labels
+// contain bare <br> tags, which would make the raw string unopenable.
+function diagramSvgFile(svgEl) {
+  var clone = svgEl.cloneNode(true);
+  var vb = (clone.getAttribute('viewBox') || '').split(/[\s,]+/).map(Number);
+  if (vb.length === 4 && vb[2] > 0 && vb[3] > 0) {
+    clone.setAttribute('width', Math.ceil(vb[2]));
+    clone.setAttribute('height', Math.ceil(vb[3]));
+  }
+  clone.removeAttribute('style');
+  clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  clone.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
+  return '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(clone);
+}
+
+// Zoom (buttons, double-click) and drag-to-pan via svg-pan-zoom. Mouse-wheel
+// zoom stays off so scrolling the chat over a diagram still scrolls the chat.
+// The SVG gets a fixed size first: its natural size, shrunk to the bubble's
+// width, and at most 480px tall -- svg-pan-zoom fits the drawing into that.
+function attachDiagramPanZoom(canvas, svgEl) {
+  var vb = (svgEl.getAttribute('viewBox') || '').split(/[\s,]+/).map(Number);
+  if (vb.length === 4 && vb[2] > 0 && vb[3] > 0) {
+    var availW = canvas.clientWidth - 16 || vb[2];
+    var w = Math.min(vb[2], availW);
+    var h = Math.min(vb[3] * (w / vb[2]), 480);
+    svgEl.style.maxWidth = 'none';
+    svgEl.setAttribute('width', w);
+    svgEl.setAttribute('height', Math.max(h, 60));
+  }
+  if (!window.svgPanZoom) return null;  // library didn't load: static diagram
+  var pz = svgPanZoom(svgEl, {
+    zoomEnabled: true, mouseWheelZoomEnabled: false, dblClickZoomEnabled: true,
+    panEnabled: true, controlIconsEnabled: false, fit: true, center: true,
+    minZoom: 0.25, maxZoom: 10,
+  });
+  svgEl.style.cursor = 'grab';
+  return pz;
+}
+
+function diagramToolbar(panZoom, svgFile, title) {
+  var bar = document.createElement('div');
+  bar.style.cssText = 'display:flex;gap:0.25rem;flex-shrink:0';
+  function btn(label, tip, onClick) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    b.title = tip;
+    b.style.cssText = 'font-size:0.7rem;line-height:1;padding:0.25rem 0.45rem;border:1px solid #e2e8f0;border-radius:0.25rem;background:#fff;color:#475569;cursor:pointer';
+    b.addEventListener('click', function(e) { e.stopPropagation(); onClick(); });
+    bar.appendChild(b);
+  }
+  if (panZoom) {
+    btn('+', 'Zoom in', function() { panZoom.zoomIn(); });
+    btn('\u2212', 'Zoom out', function() { panZoom.zoomOut(); });
+    btn('Reset', 'Fit the whole diagram', function() { panZoom.resetZoom(); panZoom.resetPan(); panZoom.fit(); panZoom.center(); });
+  }
+  btn('SVG', 'Download this diagram as an SVG file', function() {
+    var name = (title || 'diagram').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'diagram';
+    var url = URL.createObjectURL(new Blob([svgFile], { type: 'image/svg+xml' }));
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = name + '.svg';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+  });
+  return bar;
 }
 
 // Tell the server how a live diagram rendered; the waiting agent hands it
