@@ -6,6 +6,7 @@
 <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/marked@15/marked.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
 <style>
 .md-content p { margin: 0 0 0.4em }
 .md-content h1,.md-content h2,.md-content h3,.md-content h4,.md-content h5,.md-content h6 { font-weight:600;margin:0.5em 0 0.2em }
@@ -455,7 +456,9 @@ function loadConversation(conv) {
       answerEl.innerHTML = renderMarkdown(msg.text);
       bubbleEl.appendChild(answerEl);
       (msg.plots || []).forEach(function(p) {
-        if (p.plotData) {
+        if (p.diagramData) {
+          renderDiagram(bubbleEl, p.diagramData);
+        } else if (p.plotData) {
           renderPlot(bubbleEl, p.plotData);
         } else if (p.pngSrc) {
           var img = document.createElement('img');
@@ -1109,6 +1112,64 @@ function _linearRegression(xs, ys) {
   return {slope: slope, intercept: intercept};
 }
 
+// Diagrams from the create_diagram tool: Mermaid source the model wrote,
+// laid out and drawn in the browser. securityLevel 'strict' makes Mermaid
+// sanitize labels and disables click handlers, so model-written source
+// can't inject script. The source always sits in a disclosure under the
+// diagram (open when rendering fails) so the user sees what the model asked
+// for -- the same treatment SQL/REST calls get.
+if (window.mermaid) {
+  mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'neutral' });
+}
+var _diagramSeq = 0;
+
+async function renderDiagram(container, d) {
+  var wrap = document.createElement('div');
+  wrap.style.cssText = 'margin-top:0.75rem;max-width:100%';
+  if (d.title) {
+    var t = document.createElement('div');
+    t.style.cssText = 'font-size:0.8rem;font-weight:600;color:#334155;margin-bottom:0.35rem';
+    t.textContent = d.title;
+    wrap.appendChild(t);
+  }
+  var canvas = document.createElement('div');
+  canvas.style.cssText = 'background:#fff;border:1px solid #e2e8f0;border-radius:4px;padding:0.5rem;overflow-x:auto';
+  wrap.appendChild(canvas);
+
+  var details = document.createElement('details');
+  details.style.cssText = 'margin-top:0.4rem;font-size:0.72rem';
+  var summary = document.createElement('summary');
+  summary.style.cssText = 'cursor:pointer;color:#64748b;user-select:none;padding:0.1rem 0';
+  summary.textContent = 'Diagram: Mermaid source';
+  var pre = document.createElement('pre');
+  pre.style.cssText = 'background:#0f172a;color:#e2e8f0;border-radius:0.25rem;padding:0.6rem 0.75rem;margin:0.25rem 0 0;font-size:0.72rem;overflow-x:auto;white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;line-height:1.45';
+  pre.textContent = d.source || '';
+  details.appendChild(summary);
+  details.appendChild(pre);
+  wrap.appendChild(details);
+  container.appendChild(wrap);
+
+  var id = 'insight-diagram-' + (++_diagramSeq) + '-' + Date.now();
+  try {
+    if (!window.mermaid) throw new Error('Mermaid library did not load');
+    var out = await mermaid.render(id, d.source || '');
+    // Mermaid sizes the SVG itself (width 100%, max-width = natural width),
+    // so small diagrams stay small and wide ones shrink to fit.
+    canvas.innerHTML = out.svg;
+  } catch (e) {
+    // Mermaid can leave its scratch element behind when parsing fails.
+    var stray = document.getElementById('d' + id) || document.getElementById(id);
+    if (stray && !canvas.contains(stray)) stray.remove();
+    canvas.style.borderColor = '#fecaca';
+    canvas.innerHTML = '';
+    var err = document.createElement('div');
+    err.style.cssText = 'color:#dc2626;font-size:0.8rem;white-space:pre-wrap';
+    err.textContent = 'Diagram render failed: ' + ((e && e.message) || String(e));
+    canvas.appendChild(err);
+    details.open = true;
+  }
+}
+
 async function renderPlot(container, plotData) {
   var rows = plotData.rows || [];
   var xCol = plotData.x_column;
@@ -1514,6 +1575,32 @@ async function submitQuestion() {
           pendingPlots.push({ title: data.title, chart_type: data.chart_type, plotData: data });
           var container4 = document.getElementById('chat-messages');
           if (container4) container4.scrollTop = container4.scrollHeight;
+
+        } else if (data.type === 'diagram') {
+          setStatus('');
+          clearStallTimer();
+          removeThinking();
+          if (!bubbleEl) {
+            var container5 = document.getElementById('chat-messages');
+            var placeholder5 = container5 ? container5.querySelector('.text-center') : null;
+            if (placeholder5) placeholder5.remove();
+            var wrap5 = document.createElement('div');
+            wrap5.className = 'flex justify-start';
+            bubbleEl = document.createElement('div');
+            bubbleEl.style.cssText = 'max-width:95%;background:#fff;border:1px solid var(--border);border-radius:0.125rem 0.75rem 0.75rem 0.75rem;padding:0.75rem 1rem;font-size:0.85rem;color:#1e293b;word-break:break-word';
+            answerEl = document.createElement('div');
+            answerEl.style.lineHeight = '1.6';
+            bubbleEl.appendChild(answerEl);
+            wrap5.appendChild(bubbleEl);
+            if (container5) { container5.appendChild(wrap5); }
+          } else {
+            bubbleEl.style.maxWidth = '95%';
+          }
+          var diagramData = { title: data.title, source: data.source };
+          await renderDiagram(bubbleEl, diagramData);
+          pendingPlots.push({ title: data.title, diagramData: diagramData });
+          var container6 = document.getElementById('chat-messages');
+          if (container6) container6.scrollTop = container6.scrollHeight;
 
         } else if (data.type === 'preview') {
           setStatus('');
