@@ -1125,6 +1125,10 @@ if (window.mermaid) {
 var _diagramSeq = 0;
 
 async function renderDiagram(container, d) {
+  // A diagram gets the full chat width. Without this the bubble is only as
+  // wide as the text streamed so far when the diagram arrives.
+  container.style.width = '95%';
+  container.style.maxWidth = '95%';
   var wrap = document.createElement('div');
   wrap.style.cssText = 'margin-top:0.75rem;max-width:100%';
   // Title on the left, zoom / download buttons on the right (added once
@@ -1199,46 +1203,78 @@ function diagramSvgFile(svgEl) {
 
 // Zoom (buttons, double-click) and drag-to-pan via svg-pan-zoom. Mouse-wheel
 // zoom stays off so scrolling the chat over a diagram still scrolls the chat.
-// The SVG gets a fixed size first: its natural size, shrunk to the bubble's
-// width, and at most 480px tall -- svg-pan-zoom fits the drawing into that.
+// The viewport is the canvas's full width; its height follows the diagram's
+// aspect ratio, between 200 and 520px. A ResizeObserver re-lays it out and
+// refits the drawing whenever the canvas changes width (bubble widening,
+// window resize) -- and does the first layout once the canvas is on the page,
+// which for a conversation restored from history is after the render.
+// Returns a holder whose .pz is the svg-pan-zoom instance once it exists.
 function attachDiagramPanZoom(canvas, svgEl) {
+  var holder = { pz: null };
   var vb = (svgEl.getAttribute('viewBox') || '').split(/[\s,]+/).map(Number);
-  if (vb.length === 4 && vb[2] > 0 && vb[3] > 0) {
-    var availW = canvas.clientWidth - 16 || vb[2];
-    var w = Math.min(vb[2], availW);
-    var h = Math.min(vb[3] * (w / vb[2]), 480);
-    svgEl.style.maxWidth = 'none';
-    svgEl.setAttribute('width', w);
-    svgEl.setAttribute('height', Math.max(h, 60));
+  var natW = vb.length === 4 && vb[2] > 0 ? vb[2] : 0;
+  var natH = vb.length === 4 && vb[3] > 0 ? vb[3] : 0;
+  svgEl.removeAttribute('width');
+  svgEl.style.maxWidth = 'none';
+  svgEl.style.width = '100%';
+  svgEl.style.display = 'block';
+  var lastW = 0;
+  function layout() {
+    var w = canvas.clientWidth - 16;  // canvas padding
+    if (w <= 0 || w === lastW) return;
+    lastW = w;
+    var h = natW && natH ? natH * Math.min(1, w / natW) : 240;
+    svgEl.setAttribute('height', Math.round(Math.max(200, Math.min(h, 520))));
+    if (!window.svgPanZoom) return;  // library didn't load: static diagram
+    if (!holder.pz) {
+      holder.pz = svgPanZoom(svgEl, {
+        zoomEnabled: true, mouseWheelZoomEnabled: false, dblClickZoomEnabled: true,
+        panEnabled: true, controlIconsEnabled: false, fit: true, center: true,
+        minZoom: 0.25, maxZoom: 10,
+      });
+      svgEl.style.cursor = 'grab';
+    } else {
+      holder.pz.resize();
+      holder.pz.fit();
+      holder.pz.center();
+    }
   }
-  if (!window.svgPanZoom) return null;  // library didn't load: static diagram
-  var pz = svgPanZoom(svgEl, {
-    zoomEnabled: true, mouseWheelZoomEnabled: false, dblClickZoomEnabled: true,
-    panEnabled: true, controlIconsEnabled: false, fit: true, center: true,
-    minZoom: 0.25, maxZoom: 10,
-  });
-  svgEl.style.cursor = 'grab';
-  return pz;
+  if (window.ResizeObserver) new ResizeObserver(layout).observe(canvas);
+  layout();
+  return holder;
 }
 
-function diagramToolbar(panZoom, svgFile, title) {
+// The usual "download" glyph (arrow into a tray), inline so it needs no
+// icon font; same shape as Lucide/Feather's download icon.
+var _DOWNLOAD_ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:block"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+
+function diagramToolbar(zoom, svgFile, title) {
   var bar = document.createElement('div');
   bar.style.cssText = 'display:flex;gap:0.25rem;flex-shrink:0';
-  function btn(label, tip, onClick) {
+  function btn(label, tip, onClick, iconHtml) {
     var b = document.createElement('button');
     b.type = 'button';
-    b.textContent = label;
+    if (iconHtml) {
+      b.innerHTML = iconHtml;
+      b.setAttribute('aria-label', tip);
+    } else {
+      b.textContent = label;
+    }
     b.title = tip;
-    b.style.cssText = 'font-size:0.7rem;line-height:1;padding:0.25rem 0.45rem;border:1px solid #e2e8f0;border-radius:0.25rem;background:#fff;color:#475569;cursor:pointer';
+    b.style.cssText = 'display:inline-flex;align-items:center;font-size:0.7rem;line-height:1;padding:0.25rem 0.45rem;border:1px solid #e2e8f0;border-radius:0.25rem;background:#fff;color:#475569;cursor:pointer';
     b.addEventListener('click', function(e) { e.stopPropagation(); onClick(); });
     bar.appendChild(b);
   }
-  if (panZoom) {
-    btn('+', 'Zoom in', function() { panZoom.zoomIn(); });
-    btn('\u2212', 'Zoom out', function() { panZoom.zoomOut(); });
-    btn('Reset', 'Fit the whole diagram', function() { panZoom.resetZoom(); panZoom.resetPan(); panZoom.fit(); panZoom.center(); });
+  if (window.svgPanZoom) {
+    // zoom.pz appears once the diagram is laid out on the page.
+    btn('+', 'Zoom in', function() { if (zoom.pz) zoom.pz.zoomIn(); });
+    btn('\u2212', 'Zoom out', function() { if (zoom.pz) zoom.pz.zoomOut(); });
+    btn('Reset', 'Fit the whole diagram', function() {
+      if (!zoom.pz) return;
+      zoom.pz.resize(); zoom.pz.resetZoom(); zoom.pz.resetPan(); zoom.pz.fit(); zoom.pz.center();
+    });
   }
-  btn('SVG', 'Download this diagram as an SVG file', function() {
+  btn('', 'Download SVG', function() {
     var name = (title || 'diagram').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'diagram';
     var url = URL.createObjectURL(new Blob([svgFile], { type: 'image/svg+xml' }));
     var a = document.createElement('a');
@@ -1248,7 +1284,7 @@ function diagramToolbar(panZoom, svgFile, title) {
     a.click();
     a.remove();
     setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
-  });
+  }, _DOWNLOAD_ICON);
   return bar;
 }
 
